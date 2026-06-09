@@ -162,6 +162,17 @@ def process_chain(session_dir: Path, side: str) -> Path:
     return session_dir
 
 
+def _check_quality_gate(session_dir: Path) -> list[str]:
+    """collect_metrics の赤バッジ flags を返す(空なら合格)。
+
+    detect_rate < 0.85 等のセッションを「撮ったその場で」弾くための fail-fast ゲート。
+    実機料理3本(detect_rate 0.26〜0.44)のような無駄撮りを構造的に防ぐ。
+    flags の判定自体は collect_metrics.py のしきい値(単一の真実)に従う。
+    """
+    m = json.load(open(session_dir / "preprocess" / "metrics.json"))
+    return list(m.get("flags", []))
+
+
 def _write_meta(session_dir: Path, source: Path, task_label: str) -> dict:
     so101 = json.load(open(session_dir / "preprocess" / "so101_trajectory.json"))
     # 端末が付けた task ラベル(session_meta.task_label)を優先。無ければ --task-label。
@@ -250,6 +261,8 @@ def main() -> None:
                    help=".r3d 経路のみ有効(zip は端末側設定に従う)")
     p.add_argument("--include-depth", action="store_true", help="depth.png も push(既定は除外)")
     p.add_argument("--no-upload", action="store_true", help="処理のみ。HF push しない")
+    p.add_argument("--force", action="store_true",
+                   help="品質ゲート(metrics flags)に引っかかっても upload する")
     args = p.parse_args()
 
     inbox = Path(args.inbox)
@@ -266,13 +279,25 @@ def main() -> None:
         api.create_repo(args.repo, repo_type="dataset", private=True, exist_ok=True)
         status = _load_status(api, args.repo)
 
-    ok, skipped, failed = [], [], []
+    ok, skipped, flagged, failed = [], [], [], []
     for item in items:
         print(f"\n=== {item.name} ===")
         try:
             session_dir = prepare_session(item, data_dir, args.frame_stride, args.rgb_format)
             process_chain(session_dir, args.side)
             meta = _write_meta(session_dir, item, args.task_label)
+
+            # 品質ゲート: 赤バッジ付きセッションは upload しない(--force で突破可)
+            flags = _check_quality_gate(session_dir)
+            if flags and not args.force:
+                flagged.append((session_dir.name, flags))
+                print(f"  [GATE] ⚠ 品質ゲート不合格: {', '.join(flags)}")
+                print(f"         原因切り分け → {PY} -m iphone.diagnose_detection "
+                      f"--session {session_dir}")
+                continue
+            if flags:
+                print(f"  [GATE] ⚠ {', '.join(flags)} だが --force のため続行")
+
             if args.no_upload:
                 skipped.append(session_dir.name)
             else:
@@ -287,8 +312,9 @@ def main() -> None:
     print("\n========== ingest サマリ ==========")
     print(f"  push: {len(ok)} {ok}")
     print(f"  skip: {len(skipped)} {skipped}")
+    print(f"  gate: {len(flagged)} {[(s, f) for s, f in flagged]}")
     print(f"  fail: {len(failed)} {[f for f, _ in failed]}")
-    if failed:
+    if failed or flagged:
         sys.exit(1)
 
 

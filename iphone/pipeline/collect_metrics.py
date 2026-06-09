@@ -14,7 +14,10 @@ from typing import Any
 import numpy as np
 
 # contact sheet の赤バッジ判定しきい値(Docs/HANDOFF_scaling_pipeline.md §3.2)
-TH_DETECT_RATE = 0.85      # 手検出率がこれ未満で要注意
+# detect_rate は detect_span 内(手が初めて/最後に映った区間)で測る。
+# 全フレームで測ると収録のリードイン/アウト(手がシーン外)に支配され、
+# 検出器が健全でも 0.26〜0.44 に落ちる(実機料理3本の「壊滅」の正体)。
+TH_DETECT_RATE = 0.85      # span 内手検出率がこれ未満で要注意
 TH_IK_MEDIAN_MM = 8.0      # IK 誤差 median[mm]
 TH_IK_P95_MM = 20.0        # IK 誤差 p95[mm]
 TH_JERK = 0.6              # qpos 2 階差分 max[rad/frame^2]。経験的初期値(要調整)
@@ -38,6 +41,8 @@ def compute_metrics(session_dir: str | Path) -> dict[str, Any]:
     n_detected = int(hand.get("n_detected", 0))
     detect_rate = (n_detected / n_frames) if n_frames else 0.0
     detect_span = hand.get("detect_span", [0, n_frames - 1])
+    span_len = int(detect_span[1]) - int(detect_span[0]) + 1
+    detect_rate_span = (n_detected / span_len) if span_len > 0 else 0.0
 
     ik = so101.get("ik_pos_err_mm", {})
     reg = so101.get("registration", {})
@@ -64,6 +69,7 @@ def compute_metrics(session_dir: str | Path) -> dict[str, Any]:
         "fps": float(so101.get("fps", 0.0)),
         "side": so101.get("side"),
         "detect_rate": round(detect_rate, 4),
+        "detect_rate_span": round(detect_rate_span, 4),
         "detect_span": list(detect_span),
         "ik_err_median_mm": round(float(ik.get("median", 0.0)), 2),
         "ik_err_p95_mm": round(float(ik.get("p95", 0.0)), 2),
@@ -77,8 +83,8 @@ def compute_metrics(session_dir: str | Path) -> dict[str, Any]:
 
     # 赤バッジ flags
     flags: list[str] = []
-    if detect_rate < TH_DETECT_RATE:
-        flags.append(f"detect_rate {detect_rate:.2f}")
+    if detect_rate_span < TH_DETECT_RATE:
+        flags.append(f"detect_rate_span {detect_rate_span:.2f}")
     if metrics["ik_err_median_mm"] > TH_IK_MEDIAN_MM:
         flags.append(f"ik_median {metrics['ik_err_median_mm']}mm")
     if metrics["ik_err_p95_mm"] > TH_IK_P95_MM:
@@ -107,7 +113,8 @@ def main() -> None:
     m = json.load(open(out))
     badge = ("⚠ " + ", ".join(m["flags"])) if m["flags"] else "✓ clean"
     print(f"[collect_metrics] → {out}")
-    print(f"  detect_rate={m['detect_rate']} ik_median={m['ik_err_median_mm']}mm "
+    print(f"  detect_rate={m['detect_rate']} (span内={m['detect_rate_span']}) "
+          f"ik_median={m['ik_err_median_mm']}mm "
           f"ik_p95={m['ik_err_p95_mm']}mm jerk={m['qpos_jerk_max']} | {badge}")
 
 
