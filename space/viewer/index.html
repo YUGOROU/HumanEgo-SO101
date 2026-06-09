@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SO-101 プレビュー (HumanEgo iPhone fork)</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1a1d22; font-family: -apple-system, system-ui, sans-serif; }
+  #app { width: 100vw; height: 100vh; display: block; }
+  #hud {
+    position: fixed; top: 10px; left: 12px; color: #cdd3da; font-size: 12px;
+    background: rgba(20,23,28,0.7); padding: 8px 12px; border-radius: 8px;
+    line-height: 1.5; pointer-events: none; max-width: 44vw;
+  }
+  #hud b { color: #7fd1ff; }
+  #err {
+    position: fixed; bottom: 12px; left: 12px; right: 12px; color: #ff9b9b;
+    background: rgba(40,20,20,0.85); padding: 8px 12px; border-radius: 8px;
+    font-size: 12px; white-space: pre-wrap; display: none;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+    "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+    "urdf-loader": "https://cdn.jsdelivr.net/npm/urdf-loader@0.12.6/src/URDFLoader.js",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.19.2/dist/lil-gui.esm.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<canvas id="app"></canvas>
+<div id="hud">
+  <b>SO-101 プレビュー</b><br/>
+  ドラッグ=回転 / ホイール=ズーム / 右ドラッグ=パン<br/>
+  右上スライダ=関節操作<br/>
+  <span id="status">初期化中…</span>
+</div>
+<div id="err"></div>
+
+<!-- モジュール読込失敗(CDN import 解決エラー等)を確実に画面表示する非モジュールスクリプト -->
+<script>
+window.addEventListener('error', function (e) {
+  var el = document.getElementById('err');
+  if (!el) return;
+  el.style.display = 'block';
+  var msg = e.message || (e.error && e.error.message) || 'unknown error';
+  el.textContent = 'LOAD ERROR: ' + msg + (e.filename ? ('\n@ ' + e.filename + ':' + (e.lineno||'')) : '');
+}, true);
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import URDFLoader from 'urdf-loader';
+import GUI from 'lil-gui';
+
+const statusEl = document.getElementById('status');
+const errEl = document.getElementById('err');
+function showErr(msg) { errEl.style.display = 'block'; errEl.textContent = String(msg); console.error(msg); }
+function setStatus(msg) { statusEl.textContent = msg; }
+// モジュール読込/実行時のエラーを画面に出す(初期化中で固まる原因を可視化)
+window.addEventListener('error', (e) => showErr('JS error: ' + (e.message || e.error) + (e.filename ? ' @ ' + e.filename + ':' + e.lineno : '')));
+window.addEventListener('unhandledrejection', (e) => showErr('Promise reject: ' + (e.reason && e.reason.stack ? e.reason.stack : e.reason)));
+
+// 再生ステッパは setupPlayback 完了後にのみ動かす。animate() はモジュール初期化中に
+// 同期実行されるため、後段で宣言する let(trajectory/_acc 等)へ触れると TDZ で落ちる。
+// この最初のガードで、準備完了まで stepPlayback を即 return させる。
+let playbackReady = false;
+
+// ---- Scene ----
+const canvas = document.getElementById('app');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1a1d22);
+
+const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 100);
+camera.position.set(0.45, 0.4, 0.45);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0.15, 0);
+controls.enableDamping = true;
+
+// 照明
+scene.add(new THREE.HemisphereLight(0xffffff, 0x404050, 1.1));
+const dir = new THREE.DirectionalLight(0xffffff, 1.4);
+dir.position.set(1, 2, 1.5);
+scene.add(dir);
+
+// 地面グリッド(Y-up 表示の XZ 平面)+ 原点軸
+const grid = new THREE.GridHelper(1.0, 20, 0x445566, 0x2c3540);
+scene.add(grid);
+scene.add(new THREE.AxesHelper(0.1));
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+function animate() {
+  requestAnimationFrame(animate);
+  if (typeof stepPlayback === 'function') stepPlayback();
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+// ---- GUI ----
+const gui = new GUI({ title: 'SO-101 関節 / 表示' });
+// Space 版は点群が frame0 静的なので「点群を追従」は既定オフ(同一データの再取得を避ける)。
+const ui = { 収録点群を表示: true, 点群サイズ: 0.004, 再生: false, フレーム: 0, 速度: 1.0, 点群を追従: false };
+
+// 再生・軌道のグローバル状態
+let robotRef = null;          // URDF ロボット
+let trajectory = null;        // so101_trajectory.json
+let jointNames = [];          // qpos の順序
+let playing = false;
+let curFrame = 0;
+let frameSliderCtrl = null;   // タイムライン slider controller
+let lastCloudFrame = -999;    // 直近に点群を出したフレーム
+const cloudCache = new Map(); // frame -> {pos:Float32Array, col:Float32Array}
+let cloudEvery = 4;           // 何フレームごとに点群を更新するか(再生負荷調整)
+
+// ---- 設定取得 → URDF/点群ロード ----
+// Space 版: セッションは ?sid= で指定し、データは FastAPI の /api/* から取得する。
+const SID = new URLSearchParams(location.search).get('sid') || '';
+const api = (name) => `/api/${name}?sid=${encodeURIComponent(SID)}`;
+const cfg = await fetch(api('config')).then(r => r.json()).catch(e => { showErr('config 取得失敗: ' + e); return null; });
+if (!cfg) throw new Error('no config');
+
+// URDF ロード
+const manager = new THREE.LoadingManager();
+const loader = new URDFLoader(manager);
+// STL の visual mesh を読む(collision の .obj は parseCollision=false で無視)
+loader.parseCollision = false;
+loader.loadMeshCb = (path, mgr, done) => {
+  const ext = path.split('.').pop().toLowerCase();
+  if (ext === 'stl') {
+    new STLLoader(mgr).load(path, geom => {
+      geom.computeVertexNormals();
+      const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({ color: 0xdddddd, metalness: 0.1, roughness: 0.7 }));
+      done(mesh);
+    }, undefined, err => { showErr('STL ロード失敗 ' + path + ': ' + err); done(null); });
+  } else {
+    done(null); // STL 以外(collision obj 等)はスキップ
+  }
+};
+
+setStatus('SO-101 URDF を読み込み中…');
+loader.load(cfg.robot_urdf, (robot) => {
+  // URDF は Z-up → 表示は Y-up に変換
+  robot.rotation.x = -Math.PI / 2;
+  scene.add(robot);
+
+  // 関節スライダ生成
+  const jointFolder = gui.addFolder('関節 (rad)');
+  const jointState = {};
+  const movable = Object.values(robot.joints).filter(j => j.jointType !== 'fixed');
+  movable.forEach(j => {
+    const lo = Number(j.limit.lower), hi = Number(j.limit.upper);
+    const lower = Number.isFinite(lo) && lo !== hi ? lo : -Math.PI;
+    const upper = Number.isFinite(hi) && hi !== lo ? hi : Math.PI;
+    jointState[j.name] = 0;
+    jointFolder.add(jointState, j.name, lower, upper, 0.001)
+      .onChange(v => robot.setJointValue(j.name, v));
+  });
+  jointFolder.add({ リセット: () => {
+    movable.forEach(j => { jointState[j.name] = 0; robot.setJointValue(j.name, 0); });
+    jointFolder.controllers.forEach(c => c.updateDisplay && c.updateDisplay());
+  } }, 'リセット');
+  jointFolder.open();
+
+  robotRef = robot;
+  setStatus(`SO-101 ロード完了(可動関節 ${movable.length})` + (cfg.has_session ? ' / 点群読込中…' : ''));
+
+  // 軌道(関節 Action)があれば再生 UI を構築
+  if (cfg.has_trajectory) setupPlayback(jointFolder, jointState);
+
+  // 収録点群(初期フレーム)
+  if (cfg.has_session) showFrame(cfg.has_trajectory ? 0 : (cfg.pc_frame || 0), true);
+}, undefined, (err) => showErr('URDF ロード失敗: ' + err));
+
+// ---- 収録セッションの点群(フレーム可変) ----
+let pointsObj = null;
+const REG = cfg.has_trajectory;   // 軌道あり=点群も robot base frame へ registration 適用
+// 軌道ありなら点群も robot frame(Z-up)→Y-up、無しならカメラ frame→Y-up。いずれも X 軸 -90°。
+const cloudRotX = -Math.PI / 2;
+
+function ensurePointsObj() {
+  if (pointsObj) return;
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3), 3));
+  geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(3), 3));
+  const mat = new THREE.PointsMaterial({ size: ui.点群サイズ, vertexColors: true });
+  pointsObj = new THREE.Points(geom, mat);
+  pointsObj.rotation.x = cloudRotX;
+  pointsObj.visible = ui.収録点群を表示;
+  scene.add(pointsObj);
+
+  const pcFolder = gui.addFolder('収録点群');
+  pcFolder.add(ui, '収録点群を表示').onChange(v => { if (pointsObj) pointsObj.visible = v; });
+  pcFolder.add(ui, '点群サイズ', 0.001, 0.02, 0.001).onChange(v => { if (pointsObj) pointsObj.material.size = v; });
+  pcFolder.add(ui, '点群を追従').name('点群を再生に同期');
+  pcFolder.open();
+}
+
+async function fetchCloud(frame) {
+  if (cloudCache.has(frame)) return cloudCache.get(frame);
+  // Space 版は frame 0 の静的点群(registration 適用済み)を返す。frame 引数は無視される。
+  const url = api('pointcloud');
+  const pc = await fetch(url).then(r => r.json());
+  if (pc.error) throw new Error(pc.error);
+  const rec = { pos: new Float32Array(pc.positions), col: new Float32Array(pc.colors), count: pc.count };
+  if (cloudCache.size > 400) cloudCache.clear();   // メモリ上限
+  cloudCache.set(frame, rec);
+  return rec;
+}
+
+async function setCloud(frame) {
+  ensurePointsObj();
+  try {
+    const rec = await fetchCloud(frame);
+    const geom = pointsObj.geometry;
+    geom.setAttribute('position', new THREE.BufferAttribute(rec.pos, 3));
+    geom.setAttribute('color', new THREE.BufferAttribute(rec.col, 3));
+    geom.attributes.position.needsUpdate = true;
+    geom.attributes.color.needsUpdate = true;
+    geom.computeBoundingSphere();
+    lastCloudFrame = frame;
+  } catch (e) { /* フレーム欠落などは無視 */ }
+}
+
+// qpos を関節へ適用
+function applyQpos(frame) {
+  if (!trajectory || !robotRef) return;
+  const fr = trajectory.frames[frame];
+  if (!fr) return;
+  const q = fr.qpos;
+  for (let i = 0; i < jointNames.length; i++) {
+    robotRef.setJointValue(jointNames[i], q[i]);
+  }
+}
+
+// 1 フレームを反映(関節 + 点群)。forceCloud で点群も必ず更新。
+function showFrame(frame, forceCloud = false) {
+  curFrame = frame;
+  applyQpos(frame);
+  const needCloud = forceCloud || !ui.点群を追従
+    ? forceCloud
+    : (Math.abs(frame - lastCloudFrame) >= cloudEvery);
+  if (cfg.has_session && (forceCloud || (ui.点群を追従 && needCloud))) setCloud(frame);
+  if (frameSliderCtrl) { ui.フレーム = frame; frameSliderCtrl.updateDisplay(); }
+  if (trajectory) {
+    const fr = trajectory.frames[frame];
+    setStatus(`▶ frame ${frame}/${trajectory.n_frames - 1}  grasp=${fr.grasp.toFixed(2)}  ` +
+      `IK誤差=${fr.pos_err_mm.toFixed(1)}mm  [手=${trajectory.side}]  ` +
+      `※registration適用で点群を robot base frame に重畳`);
+  }
+}
+
+// ---- 再生 UI ----
+async function setupPlayback(jointFolder, jointState) {
+  trajectory = await fetch(api('trajectory')).then(r => r.json()).catch(() => null);
+  if (!trajectory || trajectory.error) { setStatus('軌道読込失敗'); return; }
+  jointNames = trajectory.joint_names;
+
+  // 手動関節スライダは再生と競合するので畳む
+  if (jointFolder) jointFolder.close();
+
+  const playFolder = gui.addFolder('▶ 人間動作 → SO-101 Action 再生');
+  playFolder.add(ui, '再生').name('再生 / 停止').onChange(v => { playing = v; _lastT = performance.now(); _acc = 0; });
+  frameSliderCtrl = playFolder.add(ui, 'フレーム', 0, trajectory.n_frames - 1, 1)
+    .onChange(v => { if (!playing) showFrame(Math.round(v), true); });
+  playFolder.add(ui, '速度', 0.1, 4.0, 0.1);
+  playFolder.add({ 先頭へ: () => { playing = false; ui.再生 = false; showFrame(0, true); } }, '先頭へ');
+  playFolder.open();
+
+  const e = trajectory.ik_pos_err_mm || {};
+  setStatus(`軌道ロード完了: ${trajectory.n_frames} フレーム / ${jointNames.length} 関節 ` +
+    `(手=${trajectory.side}, IK誤差 mean=${(e.mean||0).toFixed(1)}mm)。「再生」で人間動作を SO-101 が追従。`);
+  showFrame(0, true);
+  playbackReady = true;   // ここまで来たら stepPlayback を許可
+}
+
+// ---- 再生ステッパ(animate から駆動) ----
+let _acc = 0, _lastT = performance.now();
+function stepPlayback() {
+  if (!playbackReady) return;   // 初期化完了前は TDZ 回避のため何もしない
+  const now = performance.now();
+  const dt = (now - _lastT) / 1000; _lastT = now;
+  if (!playing || !trajectory) return;
+  const fps = (trajectory.fps || 30) * ui.速度;
+  _acc += dt * fps;
+  if (_acc >= 1) {
+    let nf = curFrame + Math.floor(_acc);
+    _acc -= Math.floor(_acc);
+    if (nf >= trajectory.n_frames) { nf = 0; }   // ループ
+    showFrame(nf, false);
+  }
+}
+</script>
+</body>
+</html>

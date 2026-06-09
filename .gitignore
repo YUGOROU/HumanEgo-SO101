@@ -1,0 +1,20 @@
+# 収録データ(正本は HF: YUGOROU/humanego-so101-raw)
+data/
+inbox/
+*.zip
+*.r3d
+
+# 環境
+.venv*/
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+
+# iOS ビルド生成物
+iphone/EgoCaptureApp/build/
+iphone/EgoCaptureApp/DerivedData/
+
+# Xcode ユーザー状態
+xcuserdata/

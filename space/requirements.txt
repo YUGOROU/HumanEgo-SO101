@@ -1,0 +1,12 @@
+gradio>=5.0
+spaces
+fastapi
+uvicorn
+huggingface_hub>=0.34
+numpy
+opencv-python-headless
+pillow
+mediapipe==0.10.35
+simple-lama-inpainting
+torch
+lerobot>=0.4.4

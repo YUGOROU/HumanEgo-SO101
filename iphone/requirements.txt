@@ -1,0 +1,7 @@
+# iPhone (Record3D) アダプタ + プレビューサーバの依存
+# MacBook 上でデータ収集時の変換とブラウザプレビューに使用(訓練は別env/Vast.ai)。
+#   uv venv .venv-iphone --python 3.12
+#   uv pip install --python .venv-iphone/bin/python -r iphone/requirements.txt
+numpy
+opencv-python
+pyliblzfse        # .r3d の .depth/.conf (LZFSE) 伸長に必須
